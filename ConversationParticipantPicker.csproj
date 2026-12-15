@@ -3,8 +3,7 @@
     <TargetFramework>netstandard2.1</TargetFramework>
     <AssemblyName>ConversationParticipantPicker</AssemblyName>
     <Product>ConversationParticipantPicker</Product>
-    <Version>1.1.1</Version>
-    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Version>1.1.2</Version>
     <LangVersion>latest</LangVersion>
     <RestoreAdditionalProjectSources>
       https://api.nuget.org/v3/index.json;
@@ -12,6 +11,7 @@
       https://nuget.samboy.dev/v3/index.json
     </RestoreAdditionalProjectSources>
     <RootNamespace>ConversationParticipantPicker</RootNamespace>
+    <SilverpineGameDir Condition="'$(SilverpineGameDir)' == ''">$(MSBuildProjectDirectory)\..\..</SilverpineGameDir>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="BepInEx.Analyzers" Version="1.*" PrivateAssets="all" />
@@ -19,8 +19,18 @@
     <PackageReference Include="UnityEngine.Modules" Version="2022.3.62" IncludeAssets="compile" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Remove="Tests\**\*.cs" />
     <Reference Include="Assembly-CSharp">
-      <HintPath>..\..\Silverpine_Data\Managed\Assembly-CSharp.dll</HintPath>
+      <HintPath>$(SilverpineGameDir)\Silverpine_Data\Managed\Assembly-CSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Unity.TextMeshPro">
+      <HintPath>$(SilverpineGameDir)\Silverpine_Data\Managed\Unity.TextMeshPro.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.UI">
+      <HintPath>$(SilverpineGameDir)\Silverpine_Data\Managed\UnityEngine.UI.dll</HintPath>
+      <Private>false</Private>
     </Reference>
   </ItemGroup>
 </Project>

@@ -1,247 +1,106 @@
 using BepInEx;
-using BepInEx.Bootstrap;
 using HarmonyLib;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
-using UnityEngine;
 
 namespace ConversationParticipantPicker;
 
 [BepInPlugin(PluginGuid, PluginName, PluginVersion)]
+[BepInDependency(AcaciaGuid, BepInDependency.DependencyFlags.SoftDependency)]
 public sealed class Plugin : BaseUnityPlugin
 {
-    public const string PluginGuid =
-        "salt.silverpine.conversationparticipantpicker";
+    public const string PluginGuid = "salt.silverpine.conversationparticipantpicker";
     public const string PluginName = "Conversation Participant Picker";
-    public const string PluginVersion = "1.1.1";
-
-    private Harmony _harmony;
+    public const string PluginVersion = "1.1.2";
+    internal const string AcaciaGuid = "salt.silverpine.acaciaunlocked";
 
     private void Awake()
     {
-        _harmony = new Harmony(PluginGuid);
-        _harmony.PatchAll();
+        try
+        {
+            ConversationInteraction.Install(new Harmony(PluginGuid));
+        }
+        catch (Exception error)
+        {
+            Logger.LogError("Could not install the conversation picker. " + error);
+        }
     }
 }
 
-[HarmonyPatch(typeof(NeuralNPC), nameof(NeuralNPC.OnInteractInnerInvoke))]
-[HarmonyPriority(Priority.First)]
-internal static class ConversationParticipantPickerPatch
+internal static class ConversationInteraction
 {
-    private const string AcaciaUnlockedGuid =
-        "salt.silverpine.acaciaunlocked";
-    // Leave room for Next page, Review, and Cancel in the six-button row.
-    private const int ParticipantsPerPage = 3;
+    // Bind before installing the patch so a changed game signature leaves native dialogue usable.
+    internal static readonly Action<NeuralNPC, string> Single =
+        Bind<Action<NeuralNPC, string>>("TriggerDialog", typeof(string));
+    internal static readonly Action<string, NeuralNPC, List<NeuralNPC>> Group =
+        Bind<Action<string, NeuralNPC, List<NeuralNPC>>>("TriggerMultiDialog",
+            typeof(string), typeof(NeuralNPC), typeof(List<NeuralNPC>));
 
-    private static bool Prefix(
-        NeuralNPC __instance,
-        string initialPlayerMessage)
+    private static T Bind<T>(string method, params Type[] arguments) where T : Delegate
     {
-        string playerMessage = initialPlayerMessage;
+        MethodInfo target = AccessTools.DeclaredMethod(typeof(NeuralNPC), method, arguments)
+            ?? throw new MissingMethodException(nameof(NeuralNPC), method);
+        return (T)target.CreateDelegate(typeof(T));
+    }
 
-        if (!InferenceServerSetupHandler.Instance.modelLoaded
-            || SaveUI.Instance.IsSavingBlocked()
-            || Player.Instance.inCombat)
+    internal static void Install(Harmony harmony)
+    {
+        _ = Single;
+        _ = Group;
+        var interaction = AccessTools.DeclaredMethod(typeof(NeuralNPC), nameof(NeuralNPC.OnInteractInnerInvoke),
+            new[] { typeof(string) });
+        // HarmonyX runs later prefixes even when an earlier prefix returns false. With
+        // Acacia Unlocked 2.3.2, use its existing entry point so only one chooser runs.
+        var legacy = Harmony.GetPatchInfo(interaction)?.Prefixes.FirstOrDefault(p =>
+            p.owner == Plugin.AcaciaGuid &&
+            p.PatchMethod.DeclaringType?.FullName == "AcaciaUnlocked.AllowAcaciaMultiDialogPatch" &&
+            p.PatchMethod.Name == "Prefix")?.PatchMethod;
+        if (legacy != null)
         {
-            return true;
+            harmony.Patch(legacy, prefix: new HarmonyMethod(typeof(ConversationInteraction), nameof(AcaciaPrefix)));
+            return;
         }
 
-        var targets = new List<NeuralNPC>();
-        AddTargets(Player.Instance.transform.GetVector2IntPosition());
-        AddTargets(__instance.transform.GetVector2IntPosition());
+        harmony.Patch(interaction, prefix: new HarmonyMethod(typeof(ConversationInteraction), nameof(Prefix))
+            { priority = Priority.First });
+    }
 
-        bool acaciaUnlocked =
-            Chainloader.PluginInfos.ContainsKey(AcaciaUnlockedGuid);
-        targets.RemoveAll(n =>
-            (!acaciaUnlocked && n.npcName == NPCName.Acacia)
-            || !DialogBox.Instance.IsEndDialogAllowed(n)
-            || !__instance.CanSeeTransform(n.transform));
+    private static bool Prefix(NeuralNPC __instance, string initialPlayerMessage, bool __runOriginal) =>
+        __runOriginal && RunNative(__instance, initialPlayerMessage,
+            BepInEx.Bootstrap.Chainloader.PluginInfos.ContainsKey(Plugin.AcaciaGuid));
 
-        if (__instance.npcName == NPCName.Acacia
-            || !DialogBox.Instance.IsEndDialogAllowed(__instance))
-        {
-            playerMessage = null;
-        }
-
-        MethodInfo triggerDialog = AccessTools.Method(
-            typeof(NeuralNPC),
-            "TriggerDialog");
-        MethodInfo triggerMultiDialog = AccessTools.Method(
-            typeof(NeuralNPC),
-            "TriggerMultiDialog");
-
-        if ((__instance.npcName != NPCName.Acacia || acaciaUnlocked)
-            && DialogBox.Instance.IsEndDialogAllowed(__instance)
-            && targets.Count > 1)
-        {
-            ShowConversationOptions();
-        }
-        else
-        {
-            triggerDialog.Invoke(
-                __instance,
-                new object[] { playerMessage });
-        }
-
+    // The legacy method is static. Its return value tells Harmony whether to run Silverpine's method.
+    private static bool AcaciaPrefix(NeuralNPC __0, string __1, ref bool __result)
+    {
+        __result = RunNative(__0, __1, acaciaUnlocked: true);
         return false;
+    }
 
-        void ShowConversationOptions()
+    internal static bool RunNative(NeuralNPC speaker, string message, bool acaciaUnlocked)
+    {
+        // Let Silverpine display its own failure messages.
+        if (!InferenceServerSetupHandler.Instance.modelLoaded || SaveUI.Instance.IsSavingBlocked()
+            || Player.Instance.inCombat) return true;
+
+        var box = DialogBox.Instance;
+        if (box.isOpen) return false;
+        if (!Roster.Ready(speaker, out var speakerName))
         {
-            DialogBox.Instance.DisplayTextNoDialog(
-                "Who would you like to talk to?",
-                new DialogOption(
-                    string.Join(", ", targets.Select(n => n.GetFinalName())),
-                    delegate { StartMultiDialog(targets); }),
-                new DialogOption(
-                    __instance.GetFinalName(),
-                    delegate
-                    {
-                        triggerDialog.Invoke(
-                            __instance,
-                            new object[] { playerMessage });
-                    }),
-                new DialogOption(
-                    "Choose participants...",
-                    delegate
-                    {
-                        ShowParticipantPicker(
-                            new HashSet<NeuralNPC> { __instance },
-                            0);
-                    }),
-                // DialogOption closes the menu by default. No callback means
-                // cancellation never invokes either conversation trigger.
-                new DialogOption("Cancel", null));
+            UpperNotificationUI.Instance.OneOff("That NPC is unavailable.");
+            return false;
         }
 
-        void ShowParticipantPicker(
-            HashSet<NeuralNPC> selected,
-            int pageIndex)
+        if ((!acaciaUnlocked && speaker.npcName == NPCName.Acacia) || !box.IsEndDialogAllowed(speaker))
         {
-            List<NeuralNPC> candidates =
-                targets.Where(n => n != __instance).ToList();
-            int pageCount =
-                (candidates.Count + ParticipantsPerPage - 1)
-                / ParticipantsPerPage;
-            pageIndex = Mathf.Clamp(pageIndex, 0, pageCount - 1);
-
-            var options = new List<DialogOption>();
-            foreach (NeuralNPC target in candidates
-                .Skip(pageIndex * ParticipantsPerPage)
-                .Take(ParticipantsPerPage))
-            {
-                NeuralNPC capturedTarget = target;
-                options.Add(new DialogOption(
-                    (selected.Contains(capturedTarget) ? "[x] " : "[ ] ")
-                    + capturedTarget.GetFinalName(),
-                    delegate
-                    {
-                        if (!selected.Add(capturedTarget))
-                        {
-                            selected.Remove(capturedTarget);
-                        }
-                        ShowParticipantPicker(selected, pageIndex);
-                    }));
-            }
-
-            if (pageCount > 1)
-            {
-                options.Add(new DialogOption(
-                    "Next page ("
-                    + (pageIndex + 1)
-                    + "/"
-                    + pageCount
-                    + ")",
-                    delegate
-                    {
-                        ShowParticipantPicker(
-                            selected,
-                            (pageIndex + 1) % pageCount);
-                    }));
-            }
-
-            options.Add(new DialogOption(
-                "Review (" + (selected.Count - 1) + " selected)",
-                delegate { ShowSelectionReview(selected, pageIndex); }));
-            options.Add(new DialogOption("Cancel", null));
-
-            DialogBox.Instance.DisplayTextNoDialog(
-                "Choose who joins "
-                + __instance.GetFinalName()
-                + ". Select names to toggle them."
-                + (pageCount > 1
-                    ? "\nPage " + (pageIndex + 1) + " of " + pageCount + "."
-                    : ""),
-                options.ToArray());
+            Single(speaker, null);
+            return false;
         }
 
-        void ShowSelectionReview(
-            HashSet<NeuralNPC> selected,
-            int returnPageIndex)
-        {
-            List<NeuralNPC> participants =
-                targets.Where(selected.Contains).ToList();
-            var options = new List<DialogOption>();
-
-            if (participants.Count > 1)
-            {
-                options.Add(new DialogOption(
-                    "Start conversation",
-                    delegate { StartMultiDialog(participants); }));
-            }
-
-            options.Add(new DialogOption(
-                "Continue selecting",
-                delegate
-                {
-                    ShowParticipantPicker(selected, returnPageIndex);
-                }));
-            options.Add(new DialogOption(
-                "Back",
-                ShowConversationOptions));
-            options.Add(new DialogOption("Cancel", null));
-
-            DialogBox.Instance.DisplayTextNoDialog(
-                participants.Count > 1
-                    ? "Conversation participants:\n"
-                        + string.Join(
-                            ", ",
-                            participants.Select(n => n.GetFinalName()))
-                    : "Select at least one NPC to join "
-                        + __instance.GetFinalName()
-                        + ".",
-                options.ToArray());
-        }
-
-        void StartMultiDialog(List<NeuralNPC> participants)
-        {
-            triggerMultiDialog.Invoke(
-                null,
-                new object[]
-                {
-                    playerMessage,
-                    __instance,
-                    participants
-                });
-        }
-
-        void AddTargets(Vector2Int position)
-        {
-            for (int x = position.x - 2; x < position.x + 3; x++)
-            {
-                for (int y = position.y - 2; y < position.y + 3; y++)
-                {
-                    foreach (NeuralNPC npc in NeuralNPC.neuralNPCs.Values)
-                    {
-                        if (npc.transform.GetVector2IntPosition()
-                                == new Vector2Int(x, y)
-                            && !targets.Contains(npc))
-                        {
-                            targets.Add(npc);
-                        }
-                    }
-                }
-            }
-        }
+        var roster = Roster.Find(speaker, speakerName, acaciaUnlocked);
+        if (roster == null) Single(speaker, message);
+        else new PickerMenu(box, roster, message).ShowChoices();
+        return false;
     }
 }
